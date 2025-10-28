@@ -70,6 +70,22 @@ if __name__ == '__main__':
     parser.add_argument('--extractTex', default=True, type=lambda x: x.lower() in ['true', '1'],
                         help='save obj use texture extracted from input image')
 
+    # advanced enhancements
+    parser.add_argument('--enable_attention', default=True, type=lambda x: x.lower() in ['true', '1'],
+                        help='enable multi-scale attention fusion for reconstruction backbone')
+    parser.add_argument('--enable_uv_refine', default=True, type=lambda x: x.lower() in ['true', '1'],
+                        help='enable UV position map guided texture refinement')
+    parser.add_argument('--enable_visibility_guidance', default=True, type=lambda x: x.lower() in ['true', '1'],
+                        help='enable adaptive visibility-aware rendering guidance')
+    parser.add_argument('--enable_expression_guidance', default=True, type=lambda x: x.lower() in ['true', '1'],
+                        help='enable expression-adaptive landmark refinement')
+    parser.add_argument('--enable_seg_refine', default=True, type=lambda x: x.lower() in ['true', '1'],
+                        help='enable segmentation-guided geometric refinement')
+    parser.add_argument('--seg_refine_lambda', default=0.15, type=float,
+                        help='smoothing lambda for segmentation-guided refinement')
+    parser.add_argument('--seg_refine_iter', default=1, type=int,
+                        help='number of iterations for segmentation-guided refinement')
+
     # backbone
     parser.add_argument('--backbone', default='resnet50', type=str,
                         help='backbone for reconstruction, support for resnet50 and mbnetv3')

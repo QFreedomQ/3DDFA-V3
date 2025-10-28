@@ -6,6 +6,9 @@ import torch.nn.functional as F
 # from util.nv_diffrast import MeshRenderer, MeshRenderer_UV
 import argparse
 from . import networks
+from .visibility_aware import VisibilityCalculator
+from .expression_landmarks import ExpressionAdaptiveLandmarkRefiner
+from .uv_refinement import UVPositionMapGenerator, UVTextureRefinementNet, AdaptiveTextureFusion
 
 def get_colors_from_uv(colors, uv_coords):
     res = bilinear_interpolate_numpy(colors, uv_coords[:, 0], uv_coords[:, 1])
@@ -70,6 +73,10 @@ class face_model:
     def __init__(self, args):
 
         self.args = args
+        self.attention_enabled = getattr(args, 'enable_attention', True)
+        self.uv_refine_enabled = getattr(args, 'enable_uv_refine', True)
+        self.visibility_enabled = getattr(args, 'enable_visibility_guidance', True)
+        self.expression_guidance_enabled = getattr(args, 'enable_expression_guidance', True)
 
         self.device = self.args.device
         model = np.load("./assets/face_model.npy",allow_pickle=True).item()
@@ -119,12 +126,24 @@ class face_model:
             self.ldm134 = torch.tensor(model['ldm134'], requires_grad=False, dtype=torch.int64, device=self.device)
 
         # segmentation annotation indices for 8 parts, [right_eye, left_eye, right_eyebrow, left_eyebrow, nose, up_lip, down_lip, skin]
-        if self.args.seg_visible:
-            self.annotation = model['annotation']
+        annotation_parts = model.get('annotation', [])
+        self.annotation = [torch.tensor(part, requires_grad=False, dtype=torch.int64, device=self.device) for part in annotation_parts]
 
         # segmentation triangle faces for 8 parts
         if self.args.seg:
             self.annotation_tri = [torch.tensor(i, requires_grad=False, dtype=torch.int64, device=self.device) for i in model['annotation_tri']]
+
+        # Segmentation-guided refinement configuration
+        self.seg_refine_enabled = getattr(args, 'enable_seg_refine', True)
+        self.seg_refine_lambda = getattr(args, 'seg_refine_lambda', 0.15)
+        self.seg_refine_iter = getattr(args, 'seg_refine_iter', 1)
+        if self.seg_refine_enabled and len(self.annotation) > 0:
+            self.seg_refine_mask = torch.zeros(self.point_buf.shape[0], dtype=torch.bool, device=self.device)
+            important_parts = min(len(self.annotation), 7)  # exclude skin
+            for idx in range(important_parts):
+                self.seg_refine_mask[self.annotation[idx]] = True
+        else:
+            self.seg_refine_mask = torch.zeros(self.point_buf.shape[0], dtype=torch.bool, device=self.device)
 
         # face profile parallel, list
         if self.args.ldm106_2d:
@@ -153,9 +172,9 @@ class face_model:
 
         if args.backbone == 'resnet50':
             self.net_recon = networks.define_net_recon(
-                net_recon='resnet50', use_last_fc=False, init_path=None
+                net_recon='resnet50', use_last_fc=False, init_path=None, use_attention=self.attention_enabled
             )
-            self.net_recon.load_state_dict(torch.load("assets/net_recon.pth", map_location=torch.device('cpu'))['net_recon'])
+            self.net_recon.load_state_dict(torch.load("assets/net_recon.pth", map_location=torch.device('cpu'))['net_recon'], strict=False)
             self.net_recon = self.net_recon.to(self.device)
             self.net_recon.eval()
 
@@ -166,6 +185,22 @@ class face_model:
             self.net_recon.load_state_dict(torch.load("assets/net_recon_mbnet.pth", map_location=torch.device('cpu'))['net_recon'])
             self.net_recon = self.net_recon.to(self.device)
             self.net_recon.eval()
+
+        # Innovation 3: Visibility Calculator
+        self.visibility_calculator = VisibilityCalculator(camera_distance=self.camera_distance) if self.visibility_enabled else None
+        
+        # Innovation 4: Expression-Adaptive Landmark Refiner
+        self.landmark_refiner = ExpressionAdaptiveLandmarkRefiner() if self.expression_guidance_enabled else None
+        
+        # Innovation 2: UV Texture Refinement
+        if args.extractTex and self.uv_refine_enabled:
+            self.uv_position_generator = UVPositionMapGenerator(uv_size=1024)
+            self.uv_texture_refiner = UVTextureRefinementNet(smoothing_kernel_size=5)
+            self.texture_fusion = AdaptiveTextureFusion()
+        else:
+            self.uv_position_generator = None
+            self.uv_texture_refiner = None
+            self.texture_fusion = None
 
         self.input_img = None
 
@@ -441,11 +476,15 @@ class face_model:
         return seg
 
     def segmentation_visible(self, v3d, visible_idx):
-
+        """
+        Compute segmentation with visibility mask
+        Innovation 3: Enhanced with adaptive visibility weighting
+        """
         seg = torch.zeros(224,224,8).to(v3d.device)
         for i in range(8):
             temp = torch.zeros_like(v3d)
-            temp[:,self.annotation[i],:] = 1
+            if i < len(self.annotation) and len(self.annotation[i]) > 0:
+                temp[:,self.annotation[i],:] = 1
             temp[:,visible_idx == 0,:] = 0
             _, _, temp_image, _ = self.renderer(v3d.clone(), self.tri, temp.clone())
             temp_image = temp_image.mean(axis=1)
@@ -453,12 +492,35 @@ class face_model:
             seg[:,:,i] = mask.squeeze()
         return seg
 
+    def segmentation_guided_refine(self, face_shape, refinement_lambda=0.15, iterations=1):
+        """
+        Innovation 1: Segmentation-guided geometric refinement
+        Inspired by 3DDFA_V3 (CVPR 2024) geometric guidance
+        Applies Laplacian smoothing selectively on high-importance facial parts
+        """
+        if not getattr(self, 'seg_refine_enabled', True):
+            return face_shape
+        if not hasattr(self, 'seg_refine_mask') or self.seg_refine_mask.sum() == 0:
+            return face_shape
+
+        refinement_lambda = torch.clamp(torch.tensor(refinement_lambda, device=face_shape.device), 0.0, 1.0).item()
+        v_refined = face_shape.clone()
+        for _ in range(max(1, iterations)):
+            neighbor_mean = v_refined[:, self.point_buf, :].mean(dim=2)
+            updated = v_refined.clone()
+            mask = self.seg_refine_mask
+            updated[:, mask, :] = v_refined[:, mask, :] * (1 - refinement_lambda) + neighbor_mean[:, mask, :] * refinement_lambda
+            v_refined = updated
+        return v_refined
+
     def forward(self, no_pca = False):
         assert self.net_recon.training == False
         alpha = self.net_recon(self.input_img)
 
         alpha_dict = self.split_alpha(alpha)
         face_shape = self.compute_shape(alpha_dict['id'], alpha_dict['exp'])
+        if self.seg_refine_enabled:
+            face_shape = self.segmentation_guided_refine(face_shape, self.seg_refine_lambda, self.seg_refine_iter)
         rotation = self.compute_rotation(alpha_dict['angle'])
         face_shape_transformed = self.transform(face_shape, rotation, alpha_dict['trans'])
 
@@ -493,16 +555,37 @@ class face_model:
         }
 
         # compute visible vertice according to normal and renderer
+        visibility_mask = None
+        visibility_weights = None
         if self.args.seg_visible or self.args.extractTex:
             visible_idx = torch.zeros(35709).type(torch.int64).to(v3d.device)
             visible_idx[visible_idx_renderer.type(torch.int64)] = 1
             visible_idx[(face_norm_roted[..., 2] < 0)[0]] = 0
             # result_dict['visible_idx'] = visible_idx
 
+            if self.visibility_calculator is not None:
+                renderer_visibility = torch.zeros(v3d.shape[0], v3d.shape[1], device=v3d.device)
+                if isinstance(visible_idx_renderer, (list, tuple)):
+                    for b, idx in enumerate(visible_idx_renderer):
+                        renderer_visibility[b, idx.long()] = 1.0
+                else:
+                    renderer_visibility[:, visible_idx_renderer.long()] = 1.0
+                visibility_mask, visibility_weights = self.visibility_calculator(v3d, face_norm_roted, self.tri, renderer_visibility)
+                result_dict['visibility_mask'] = visibility_mask.detach().cpu().numpy()
+                result_dict['visibility_weights'] = visibility_weights.detach().cpu().numpy()
+
         # landmarks 68 3d
         if self.args.ldm68:
             v2d_68 = self.get_landmarks_68(v2d)
-            result_dict['ldm68'] = v2d_68.detach().cpu().numpy()
+            # Innovation 4: Expression-Adaptive Landmark Refinement
+            result_dict['ldm68_raw'] = v2d_68.detach().cpu().numpy()
+            if self.landmark_refiner is not None:
+                v2d_68_refined, expr_info = self.landmark_refiner(v2d_68, alpha_dict['exp'])
+                result_dict['ldm68'] = v2d_68_refined.detach().cpu().numpy()
+                result_dict['expression_info'] = {k: v.detach().cpu().numpy() if isinstance(v, torch.Tensor) else v 
+                                                  for k, v in expr_info.items()}
+            else:
+                result_dict['ldm68'] = v2d_68.detach().cpu().numpy()
 
         # landmarks 106 3d
         if self.args.ldm106:

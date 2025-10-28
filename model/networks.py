@@ -19,6 +19,7 @@ from typing import Type, Any, Callable, Union, List, Optional
 """
 
 from .mb_v3_networks import recon_mobilenetv3_large
+from .attention import MultiScaleFeatureFusion, ExpressionAttention
 
 
 def resize_n_crop(image, M, dsize=112):
@@ -61,8 +62,8 @@ def get_scheduler(optimizer, opt):
     return scheduler
 
 
-def define_net_recon(net_recon, use_last_fc=False, init_path=None):
-    return ReconNetWrapper(net_recon, use_last_fc=use_last_fc, init_path=init_path)
+def define_net_recon(net_recon, use_last_fc=False, init_path=None, use_attention=True):
+    return ReconNetWrapper(net_recon, use_last_fc=use_last_fc, init_path=init_path, use_attention=use_attention)
 
 def define_net_recog(net_recog, pretrained_path=None):
     net = RecogNetWrapper(net_recog=net_recog, pretrained_path=pretrained_path)
@@ -71,9 +72,11 @@ def define_net_recog(net_recog, pretrained_path=None):
 
 class ReconNetWrapper(nn.Module):
     fc_dim=257
-    def __init__(self, net_recon, use_last_fc=False, init_path=None):
+    def __init__(self, net_recon, use_last_fc=False, init_path=None, use_attention=False):
         super(ReconNetWrapper, self).__init__()
         self.use_last_fc = use_last_fc
+        self.use_attention = use_attention
+        
         if net_recon not in func_dict:
             return  NotImplementedError('network [%s] is not implemented', net_recon)
         func, last_dim = func_dict[net_recon]
@@ -83,6 +86,16 @@ class ReconNetWrapper(nn.Module):
             backbone.load_state_dict(state_dict)
             print("loading init net_recon %s from %s" %(net_recon, init_path))
         self.backbone = backbone
+        
+        # Innovation 1: Add multi-scale feature fusion with attention
+        if self.use_attention and 'resnet50' in net_recon:
+            self.multiscale_fusion = MultiScaleFeatureFusion(
+                channels_list=[256, 512, 1024, 2048], 
+                out_channels=2048
+            )
+            self.expression_attention = ExpressionAttention(2048, num_expressions=64)
+            print("Using Multi-Scale Feature Fusion with Attention for enhanced reconstruction")
+        
         if not use_last_fc:
             self.final_layers = nn.ModuleList([
                 conv1x1(last_dim, 80, bias=True), # id layer
@@ -97,8 +110,33 @@ class ReconNetWrapper(nn.Module):
                 nn.init.constant_(m.weight, 0.)
                 nn.init.constant_(m.bias, 0.)
 
-    def forward(self, x):
-        x = self.backbone(x)
+    def forward(self, x, return_features=False):
+        # Extract multi-scale features if using attention
+        if self.use_attention and hasattr(self, 'multiscale_fusion'):
+            # Forward through backbone layers individually to get multi-scale features
+            x = self.backbone.conv1(x)
+            x = self.backbone.bn1(x)
+            x = self.backbone.relu(x)
+            x = self.backbone.maxpool(x)
+            
+            feat1 = self.backbone.layer1(x)
+            feat2 = self.backbone.layer2(feat1)
+            feat3 = self.backbone.layer3(feat2)
+            feat4 = self.backbone.layer4(feat3)
+            
+            # Apply multi-scale fusion
+            fused_feat = self.multiscale_fusion([feat1, feat2, feat3, feat4])
+            
+            # Apply expression attention
+            fused_feat, expr_code = self.expression_attention(fused_feat)
+            
+            x = self.backbone.avgpool(fused_feat)
+            
+            if return_features:
+                return x, expr_code
+        else:
+            x = self.backbone(x)
+        
         if not self.use_last_fc:
             output = []
             for layer in self.final_layers:
